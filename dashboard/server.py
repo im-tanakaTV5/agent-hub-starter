@@ -15,6 +15,7 @@ AGENTS_DIR    = BASE_DIR / 'agents'
 REPORTS_DIR   = BASE_DIR / 'reports'
 CLAUDE_PROJECTS      = Path.home() / '.claude' / 'projects'
 SESSION_LABELS_FILE  = DASHBOARD_DIR / 'session_labels.json'
+PORT = 8765
 
 sys.path.insert(0, str(BASE_DIR / 'scripts'))
 import claude_manager
@@ -356,6 +357,21 @@ def get_session_transcript(session_id: str) -> dict | None:
     return None
 
 
+EDITABLE = {'.md', '.txt', '.csv', '.json'}
+
+def _resolve_path(raw: str):
+    raw = raw.strip().strip('`')
+    if not raw:
+        return None
+    try:
+        p = Path(raw).expanduser()
+        if not p.is_absolute():
+            p = BASE_DIR / re.sub(r'^(\.\.[\\/])+', '', raw)   # 指示書の ../../shared/… はこのフォルダの直下から見る
+        return p.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 # ── HTTP handler ─────────────────────────────────────────────────────────────
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -366,18 +382,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type',  'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(body)
 
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header('Access-Control-Allow-Origin',  '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
-        self.end_headers()
+    def _trusted(self) -> bool:
+        """この画面自身からの要求だけ受ける。ほかのWebサイトが、開いているブラウザ越しに
+        ファイルを読み書きしたり claude を動かしたりするのを防ぐ。"""
+        ok = {f'localhost:{PORT}', f'127.0.0.1:{PORT}'}
+        origin = self.headers.get('Origin')
+        if self.headers.get('Host') in ok and (origin is None or origin in {f'http://{h}' for h in ok}):
+            return True
+        self.send_error(403)
+        return False
 
     def do_DELETE(self):
+        if not self._trusted():
+            return
         path = self.path.split('?')[0]
         if path.startswith('/api/session/'):
             sid = path[len('/api/session/'):]
@@ -410,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
         self._send_json({'error': 'not found'}, 404)
     def do_POST(self):
+        if not self._trusted():
+            return
         path = self.path.split('?')[0]
         if path == '/api/chat':
             length = int(self.headers.get('Content-Length', 0))
@@ -433,6 +455,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_PUT(self):
+        if not self._trusted():
+            return
         path = self.path.split('?')[0]
         if path.startswith('/api/session/') and path.endswith('/label'):
             sid = path[len('/api/session/'):-len('/label')]
@@ -462,6 +486,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_GET(self):
+        if not self._trusted():
+            return
         path = self.path.split('?')[0]
 
         if path in ('/', '/index.html'):
@@ -559,13 +585,17 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({'ok': True, 'path': rel})
 
     def _validate_file_path(self, req_path: str):
-        if not req_path: return None
-        req_path = req_path.strip()
-        if req_path.startswith('/'):
-            p = Path(req_path).resolve()
-        else:
-            p = (BASE_DIR / req_path).resolve()
-        return p
+        """開いてよいのは、このフォルダの中の文書（隠しフォルダは除く）と、
+        部門の指示書の「データソース」に書いてある文書だけ。"""
+        fp = _resolve_path(req_path)
+        if fp is None or fp.suffix.lower() not in EDITABLE or not fp.is_file():
+            return None
+        try:
+            inside = fp.relative_to(BASE_DIR.resolve())
+        except ValueError:
+            listed = {_resolve_path(src['path']) for a in get_capabilities() for src in a['sources']}
+            return fp if fp in listed else None
+        return None if any(x.startswith('.') for x in inside.parts) else fp
 
     def _get_file(self, req_path: str):
         fp = self._validate_file_path(req_path)
@@ -585,7 +615,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({'error': 'invalid path'}, 400)
             return
         try:
-            fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(content, encoding='utf-8')
         except Exception as e:
             self._send_json({'error': str(e)}, 500)
@@ -624,7 +653,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type',  'text/event-stream')
         self.send_header('Cache-Control', 'no-cache')
         self.send_header('Connection',    'keep-alive')
-        self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
 
         q: queue.Queue = queue.Queue()
@@ -969,7 +997,7 @@ def _watch_configs():
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 if __name__ == '__main__':
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     LOG_FILE.touch(exist_ok=True)
@@ -979,8 +1007,8 @@ if __name__ == '__main__':
     threading.Thread(target=_watch_configs, daemon=True).start()
 
     ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer(('localhost', port), Handler)
-    print(f'Agent Hub Dashboard → http://localhost:{port}')
+    server = ThreadingHTTPServer(('localhost', PORT), Handler)
+    print(f'Agent Hub Dashboard → http://localhost:{PORT}')
     print('Ctrl+C to stop.')
     try:
         server.serve_forever()
